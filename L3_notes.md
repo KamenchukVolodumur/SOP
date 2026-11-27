@@ -38,6 +38,16 @@
 #include <unistd.h>
 
 #define ERR(source) (perror(source), fprintf(stderr, "%s:%d\n", __FILE__, __LINE__), exit(EXIT_FAILURE))
+#define HANDLE_ERR(func)                                                             \
+    ({                                                                               \
+        int __result = func;                                                         \
+        if (__result)                                                                \
+        {                                                                            \
+            fprintf(stderr, #func);                                                  \
+            fprintf(stderr, ": %s %s:%d\n", strerror(__result), __FILE__, __LINE__); \
+            exit(EXIT_FAILURE);                                                      \
+        }                                                                            \
+    })
 
 static void usage(char* name)
 {
@@ -61,15 +71,13 @@ int main(int argc, char** argv)
 ```
 
 > [!IMPORTANT]
-> **Обробка помилок у `pthread_*`:**  
-> На відміну від `open` чи `read`, функції `pthread_create` та `pthread_join` **НЕ записують** код помилки в глобальну змінну `errno`. Вони повертають його напряму (`0` — усе ок, `!= 0` — помилка).  
-> Щоб працював звичний макрос `ERR(...)`, роби так:
+> **Обробка помилок: `ERR` vs `HANDLE_ERR`**  
+> * **`ERR(source)`** — для звичайних системних функцій (`open`, `malloc`, `read`), які пишуть код помилки в глобальну змінну `errno`.  
+> * **`HANDLE_ERR(func)`** — спеціально для функцій **`pthread_*`** (`pthread_create`, `pthread_join`, `pthread_mutex_lock` тощо). Вони **НЕ чіпають `errno`**, а повертають код помилки напряму (`0` — ок, `!= 0` — помилка).
+> 
+> Макрос `HANDLE_ERR` сам перевірить результат і при помилці роздрукує точну назву виклику + текст через `strerror`:
 > ```c
-> int err = pthread_create(...);
-> if (err != 0) {
->     errno = err;
->     ERR("pthread_create");
-> }
+> HANDLE_ERR(pthread_create(&tids[i], NULL, worker, &args[i]));
 > ```
 
 ---
@@ -173,9 +181,20 @@ int pthread_join(pthread_t thread, void **value_ptr);
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 
 #define ERR(source) (perror(source), fprintf(stderr, "%s:%d\n", __FILE__, __LINE__), exit(EXIT_FAILURE))
+#define HANDLE_ERR(func)                                                             \
+    ({                                                                               \
+        int __result = func;                                                         \
+        if (__result)                                                                \
+        {                                                                            \
+            fprintf(stderr, #func);                                                  \
+            fprintf(stderr, ": %s %s:%d\n", strerror(__result), __FILE__, __LINE__); \
+            exit(EXIT_FAILURE);                                                      \
+        }                                                                            \
+    })
 
 // Твоя власна структура з усім, що потрібно потоку
 typedef struct {
@@ -214,22 +233,14 @@ int main(int argc, char** argv) {
         args[i].id = i;
         args[i].seed = (unsigned int)(time(NULL) ^ (i * 1337));
 
-        int err = pthread_create(&tids[i], NULL, worker, &args[i]);
-        if (err != 0) {
-            errno = err;
-            ERR("pthread_create");
-        }
+        HANDLE_ERR(pthread_create(&tids[i], NULL, worker, &args[i]));
     }
 
     // Крок 4 і 5: чекаємо завершення кожного потоку, забираємо результат і прибираємо
     int total_sum = 0;
     for (int i = 0; i < n; i++) {
         void* res_ptr = NULL;
-        int err = pthread_join(tids[i], &res_ptr);
-        if (err != 0) {
-            errno = err;
-            ERR("pthread_join");
-        }
+        HANDLE_ERR(pthread_join(tids[i], &res_ptr));
 
         int* res = (int*)res_ptr;
         total_sum += *res;
