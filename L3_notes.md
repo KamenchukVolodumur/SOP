@@ -15,6 +15,11 @@
 5. [Повний покроковий шаблон (Послідовність подій)](#05-повний-покроковий-шаблон)
 6. [Від'єднані потоки (`detached`)](#06-відєднані-потоки-detached)
 7. [Синхронізація: М'ютекс (`pthread_mutex_t`) та шаблон `shared_t`](#07-синхронізація-мютекс-та-шаблон-shared_t)
+8. [Сигнали і потоки: надсилання, маски та `sigwait`](#08-сигнали-і-потоки-надсилання-маски-та-sigwait)
+9. [Шаблон роботи з сигналами та підводні камені (`prog19.c`)](#09-шаблон-роботи-з-сигналами-та-підводні-камені-prog19c)
+10. [Скасування потоків (`pthread_cancel`) та Cleanup Handlers](#10-скасування-потоків-pthread_cancel-та-cleanup-handlers)
+11. [Шаблон скасування з cleanup та підводні камені (`prog20.c`)](#11-шаблон-скасування-з-cleanup-та-підводні-камені-prog20c)
+12. [Шпаргалка «Uwagi i pytania» (Сигнали + Скасування)](#12-шпаргалка-uwagi-i-pytania-сигнали--скасування)
 
 ---
 
@@ -448,3 +453,356 @@ int main(void) {
     return EXIT_SUCCESS;
 }
 ```
+
+
+---
+
+## 08. Сигнали і потоки: надсилання, маски та `sigwait`
+
+**Сигнали** — це асинхронний механізм сповіщення про події в Unix (`SIGINT`, `SIGTERM`, `SIGQUIT`, `SIGUSR1`, `SIGALRM` тощо; повний список і дії за замовчуванням: `man 7 signal`).
+
+### Як це працює в багатопотоковому процесі
+* **Обробники сигналів (дії)** — спільні для всього процесу, але **маска заблокованих сигналів — власна (локальна) у кожного потоку**.
+* Коли сигнал приходить **процесу** (`kill(pid, sig)` або `Ctrl+C`), ОС доставляє його **одному довільному потоку**, який цей сигнал **не заблокував** (або який чекає на нього в `sigwait`).
+* Якщо хоча б один потік не заблокував сигнал і немає обробника — він виконає **дію за замовчуванням** (для більшості сигналів це **завершення всього процесу**!).
+
+### Чому на лабі НЕ використовують `sigaction` і `sigprocmask`
+* **`sigprocmask()`** у багатопотоковій програмі має **невизначену поведінку (UB)** — завжди використовуй **`pthread_sigmask()`**.
+* **Асинхронні signal handlers (`sigaction`)** переривають потік у випадковий момент: ламають сисколи (`read`, `write`, `nanosleep`) з `errno == EINTR`, усередині handler'а не можна безпечно викликати `printf`, `malloc`, `pthread_mutex_lock`, і доводиться використовувати глобальні змінні.
+* **Правильний підхід (L3):**
+  1. Заблокувати потрібні сигнали **в усіх потоках** (у `main` **ДО** викликів `pthread_create`).
+  2. Створити **один окремий потік** спеціально для обробки сигналів.
+  3. У цьому потоці синхронно чекати на сигнали через **`sigwait()`** і передавати команди іншим потокам через спільні змінні під м'ютексом.
+
+---
+
+### Ключові функції для роботи з сигналами
+
+#### 1. `kill` — надіслати сигнал процесу або групі процесів (`man 3p kill`)
+```c
+int kill(pid_t pid, int sig);
+```
+* **Повертає:** `0` при успіху, **`-1` при помилці** і ставить **`errno`** (`EINVAL`, `EPERM`, `ESRCH`) $\rightarrow$ перевіряємо через **`ERR("kill")`**.
+* **Варіанти `pid`:**
+  * `pid > 0` — конкретному процесу з PID = `pid` (напр., `kill(getpid(), SIGUSR1)` — самому собі).
+  * `pid == 0` — усій групі процесів відправника (**включно із самим собою**).
+  * `pid == -1` — усім процесам у системі, на які є права (на лабах не використовуємо!).
+  * `pid < -1` — групі процесів із PGID = `|pid|`.
+* **Варіанти `sig`:**
+  * Макрос із `<signal.h>` (`SIGTERM`, `SIGKILL`, `SIGUSR1` тощо).
+  * **`0`** — сигнал реально **не надсилається**, ОС лише перевіряє, чи існує процес і чи є права (перевірка «чи живий процес»).
+
+#### 2. `pthread_kill` — надіслати сигнал конкретному потоку (`man 3p pthread_kill`)
+```c
+int pthread_kill(pthread_t thread, int sig);
+```
+* **Повертає:** `0` при успіху або **код помилки напряму** (`ESRCH`, `EINVAL`), **`errno` НЕ ставить** $\rightarrow$ перевіряємо через **`HANDLE_ERR(...)`**.
+* **Особливість:** сигнал отримує **тільки** потік `thread`. Якщо в ньому сигнал заблокований, сигнал не губиться — він стає у чергу очікування (**pending**) і буде отриманий одразу після зняття блоку або у `sigwait`.
+* Так само підтримує `sig == 0` (перевірка, чи ще існує потік `thread`).
+
+> [!WARNING]
+> Навіть якщо надіслати `SIGTERM`/`SIGINT` через `pthread_kill(tid, SIGTERM)` потоку, де цей сигнал **не** заблокований і немає `sigwait`, дія за замовчуванням уб'є **весь процес**, а не лише цей потік!
+
+#### 3. Операції з набором сигналів `sigset_t`
+```c
+int sigemptyset(sigset_t *set);            // Очистити набір (ОБОВ'ЯЗКОВО перед використанням!)
+int sigfillset(sigset_t *set);             // Додати всі сигнали
+int sigaddset(sigset_t *set, int signo);   // Додати конкретний сигнал
+int sigdelset(sigset_t *set, int signo);   // Видалити конкретний сигнал
+```
+* **Повертають:** `0` при успіху, `-1` + `errno` при помилці (`ERR`).
+
+#### 4. `pthread_sigmask` — налаштування маски потоку (`man 3p pthread_sigmask`)
+```c
+int pthread_sigmask(int how, const sigset_t *restrict set, sigset_t *restrict oset);
+```
+* **Повертає:** `0` при успіху або **код помилки напряму** (`HANDLE_ERR`).
+* **Успадкування:** кожен новий потік **успадковує маску** від потоку, який його створив (`pthread_create`).
+
+| Аргумент | Значення / Пояснення |
+| :--- | :--- |
+| **`how`** | `SIG_BLOCK` — **додати** сигнали з `set` до заблокованих (`нова = стара ∪ set`).<br>`SIG_UNBLOCK` — **прибрати** сигнали з `set` (`нова = стара \ set`).<br>`SIG_SETMASK` — **повністю замінити** маску на `set`. |
+| **`set`** | Вказівник на підготовлений `sigset_t` (може бути `NULL`, якщо хочемо лише прочитати поточну маску в `oset`). |
+| **`oset`** | Куди зберегти **стару** маску (щоб потім відновити через `SIG_SETMASK`), або **`NULL`**, якщо стара маска не потрібна. |
+
+#### 5. `sigwait` — синхронне очікування сигналу (`man 3p sigwait`)
+```c
+int sigwait(const sigset_t *restrict set, int *restrict sig);
+```
+* **Повертає:** `0` при успіху або **код помилки напряму** (`HANDLE_ERR` — **не ставить `errno`!**).
+* **Аргументи:**
+  * `set` — набір сигналів, на які чекаємо (**вони ОБОВ'ЯЗКОВО мають бути заблоковані** через `pthread_sigmask`!).
+  * `sig` — вихідний параметр (`&signo`), куди запишеться номер отриманого сигналу.
+
+---
+
+## 09. Шаблон роботи з сигналами та підводні камені (`prog19.c`)
+
+**Ідея завдання `prog19.c`:** `main` щосекунди друкує масив чисел `1..k`. Окремий потік чекає на сигнали: `SIGINT` (`Ctrl+C`) видаляє випадкове число з масиву, `SIGQUIT` (`Ctrl+\`) ставить прапорець `STOP` і завершує роботу.
+
+### Універсальний шаблон (Signal-потік + `shared_t`)
+
+```c
+typedef struct {
+    pthread_mutex_t mtx;
+    int stop;
+    // ... інші спільні дані (напр. масив) ...
+} shared_t;
+
+typedef struct {
+    shared_t* shared;
+    sigset_t* mask;
+    unsigned int seed;
+} sig_args_t;
+
+void* signal_handler_thread(void* void_arg) {
+    sig_args_t* args = (sig_args_t*)void_arg;
+    int signo;
+
+    while (1) {
+        HANDLE_ERR(sigwait(args->mask, &signo));
+
+        switch (signo) {
+            case SIGINT:
+                // Безпечно беремо м'ютекс, бо ми у звичайному потоці!
+                pthread_mutex_lock(&args->shared->mtx);
+                // ... реакція на SIGINT ...
+                pthread_mutex_unlock(&args->shared->mtx);
+                break;
+
+            case SIGQUIT:
+                pthread_mutex_lock(&args->shared->mtx);
+                args->shared->stop = 1;
+                pthread_mutex_unlock(&args->shared->mtx);
+                return NULL; // виходимо з потоку обробки сигналів
+
+            default:
+                fprintf(stderr, "Unexpected signal %d\n", signo);
+                exit(EXIT_FAILURE);
+        }
+    }
+    return NULL;
+}
+
+int main(void) {
+    shared_t shared = { .stop = 0 };
+    HANDLE_ERR(pthread_mutex_init(&shared.mtx, NULL));
+
+    // 1. Блокуємо сигнали в main ДО створення будь-яких потоків!
+    sigset_t mask, oldmask;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGINT);
+    sigaddset(&mask, SIGQUIT);
+    HANDLE_ERR(pthread_sigmask(SIG_BLOCK, &mask, &oldmask));
+
+    // 2. Запускаємо окремий потік для сигналів
+    pthread_t sig_tid;
+    sig_args_t sig_args = { .shared = &shared, .mask = &mask, .seed = (unsigned int)time(NULL) };
+    HANDLE_ERR(pthread_create(&sig_tid, NULL, signal_handler_thread, &sig_args));
+
+    // 3. Тут створюємо робочі потоки (вони автоматично успадкують mask!)
+    // ...
+
+    // 4. Основний цикл / очікування робочих потоків
+    while (1) {
+        pthread_mutex_lock(&shared.mtx);
+        int should_stop = shared.stop;
+        pthread_mutex_unlock(&shared.mtx);
+        if (should_stop)
+            break;
+        sleep(1);
+    }
+
+    // 5. Якщо робочі потоки закінчились самі (без SIGQUIT), розбуди signal-потік!
+    // Варіант А: pthread_kill(sig_tid, SIGQUIT); (ігноруючи ESRCH)
+    // Варіант Б: pthread_cancel(sig_tid);        (ігноруючи ESRCH, бо sigwait — точка скасування)
+    HANDLE_ERR(pthread_join(sig_tid, NULL));
+
+    HANDLE_ERR(pthread_mutex_destroy(&shared.mtx));
+    HANDLE_ERR(pthread_sigmask(SIG_SETMASK, &oldmask, NULL));
+    return EXIT_SUCCESS;
+}
+```
+
+> [!CAUTION]
+> **Коли цей шаблон спрацює НЕПРАВИЛЬНО (усі нюанси):**
+> 1. **Поставив `pthread_sigmask` ПІСЛЯ `pthread_create`:** робочі потоки встигли успадкувати стару (незаблоковану) маску $\rightarrow$ `Ctrl+C` влучить у робочий потік і вб'є весь процес замість `sigwait`.
+> 2. **Забув `sigemptyset(&mask)`:** `mask` на стеку містить випадкове сміття $\rightarrow$ UB або блокування випадкових сигналів.
+> 3. **Зависання на `pthread_join(sig_tid, NULL)`:** якщо задача завершилась сама (без сигналу `SIGQUIT`), `signal_handler_thread` лишається **вічно спати в `sigwait`**. Перед `pthread_join(sig_tid, NULL)` його треба або розбудити через `pthread_kill(sig_tid, SIGQUIT)`, або скасувати через `pthread_cancel(sig_tid)` (обробивши можливий `ESRCH`, якщо потік уже вийшов!).
+> 4. **Злипання сигналів (Coalescing):** звичайні сигнали (`SIGUSR1`, `SIGINT`) **не мають лічильника черги**. Якщо надіслати `SIGUSR1` 5 разів підряд, поки потік зайнятий, `sigwait` може прокинутися лише 1 раз.
+> 5. **`SIGKILL` і `SIGSTOP`:** їх неможливо заблокувати або перехопити в `sigwait`.
+> 6. **Плутанина `ERR` vs `HANDLE_ERR`:** `sigwait`, `pthread_sigmask` і `pthread_kill` повертають код помилки **напряму** (`HANDLE_ERR`), а `kill` ставить `errno` (`ERR`).
+> 7. **Видалення з масиву в `prog19.c`:** при видаленні елементів не зсувають весь масив, а позначають видалений елемент як `DELETED_ITEM (-1)` і зменшують `arrayCount`. Якщо `arrayCount == 0`, не роби `rand() % arrayCount` (буде ділення на нуль!).
+
+---
+
+## 10. Скасування потоків (`pthread_cancel`) та Cleanup Handlers
+
+Коли потік заснув надовго (`nanosleep`, `sleep`, `read`, `sigwait`) і не може перевірити прапорець `stop = 1`, його можна примусово зупинити через **`pthread_cancel`**.
+
+### Ключові функції скасування
+
+#### 1. `pthread_cancel` — надіслати запит на скасування (`man 3p pthread_cancel`)
+```c
+int pthread_cancel(pthread_t thread);
+```
+* **Повертає:** `0` при успіху або код помилки напряму (`ESRCH`, якщо потік уже не існує).
+* **Важливо:** функція **не чекає**, поки потік завершиться — вона лише виставляє йому запит на скасування. Щоб дочекатись фактичного завершення, потрібен `pthread_join`.
+
+#### 2. `pthread_setcancelstate` та `pthread_setcanceltype`
+```c
+int pthread_setcancelstate(int state, int *oldstate);
+int pthread_setcanceltype(int type, int *oldtype);
+```
+* **Повертають:** `0` або код помилки напряму (`HANDLE_ERR`). `oldstate`/`oldtype` можна передати як `NULL`.
+* **Стан (`state`):**
+  * `PTHREAD_CANCEL_ENABLE` *(за замовчуванням)* — потік реагує на скасування.
+  * `PTHREAD_CANCEL_DISABLE` — потік тимчасово ігнорує скасування (запит чекає, поки знову не ввімкнуть `ENABLE`).
+* **Тип (`type`):**
+  * `PTHREAD_CANCEL_DEFERRED` *(за замовчуванням і рекомендований)* — потік зупиняється **тільки на найближчій точці скасування (cancellation point)**: `nanosleep`, `sleep`, `read`, `write`, `pthread_join`, `sigwait`, `pthread_cond_wait` тощо (повний список: `man 7 pthreads`).
+  * `PTHREAD_CANCEL_ASYNCHRONOUS` — зупиняється миттєво в будь-якій інструкції. **Небезпечно:** може обірвати `malloc`/`printf` або не встигнути прибрати ресурси.
+* **Явна точка скасування:** `void pthread_testcancel(void);` — якщо потік крутиться в циклі без блокуючих функцій, додай цей виклик, щоб `pthread_cancel` міг його зупинити.
+
+#### 3. Cleanup Handlers (`man 3p pthread_cleanup_push`, `pthread_cleanup_pop`)
+Якщо потік скасують під час сну, коли він тримає м'ютекс, виділив пам'ять або збільшив лічильник — без прибирання виникне **deadlock** або **витік/зламаний лічильник**.
+
+```c
+void pthread_cleanup_push(void (*routine)(void*), void *arg);
+void pthread_cleanup_pop(int execute);
+```
+* **Не повертають значення** (`void` — насправді реалізовані як макроси з `{` та `}`).
+* Сигнатура функції-прибиральника: `void cleanup_func(void *arg);`.
+* **Порядок виклику:** **LIFO** (як стек — остання додана функція виконається першою).
+* **Коли спрацьовує `routine(arg)`:**
+  1. Потік скасували через `pthread_cancel`.
+  2. Потік викликав `pthread_exit()`.
+  3. Потік дійшов до **`pthread_cleanup_pop(1)`** (будь-яке ненульове `execute` виконує `routine` і при звичайному проходженні коду; `0` — лише знімає зі стека без виконання).
+  * *(При звичайному `return` із функції потоку cleanup handlers **НЕ** викликаються!)*
+
+#### 4. Очікування скасованого потоку (`pthread_join`)
+```c
+void* res = NULL;
+HANDLE_ERR(pthread_join(tid, &res));
+if (res == PTHREAD_CANCELED) {
+    // Потік був саме скасований!
+}
+```
+
+#### 5. Вимірювання часу (`clock_gettime`, `man 7 time`)
+```c
+int clock_gettime(clockid_t clk_id, struct timespec *tp);
+```
+* **Повертає:** `0` при успіху, `-1` + `errno` (`ERR`).
+* Використовуй **`CLOCK_MONOTONIC`** (не стрибає при зміні системного часу) або `CLOCK_REALTIME` (як у `prog20.c`).
+
+---
+
+## 11. Шаблон скасування з cleanup та підводні камені (`prog20.c`)
+
+**Ідея завдання `prog20.c`:** `n <= 100` потоків-студентів проходять 1 $\rightarrow$ 2 $\rightarrow$ 3 курс (по 1 с на кожному) $\rightarrow$ інженери. `main` протягом 4 секунд кожні 100–300 мс відраховує (`pthread_cancel`) випадкового студента. Якщо студента відрахували під час сну на курсі, cleanup handler має відняти його з лічильника цього курсу.
+
+### Чистий шаблон (з виправленням пасток `prog20.c`)
+
+```c
+#define YEARS_COUNT 4
+#define ENGINEERS_IDX 3
+
+typedef struct {
+    int values[YEARS_COUNT];
+    pthread_mutex_t mutexes[YEARS_COUNT];
+} year_counters_t;
+
+typedef struct {
+    year_counters_t* counters;
+    int current_year;
+} student_args_t;
+
+// Cleanup handler: безпечно зменшує лічильник поточного курсу
+void decrement_counter(void* void_arg) {
+    student_args_t* args = (student_args_t*)void_arg;
+    int y = args->current_year;
+
+    pthread_mutex_lock(&args->counters->mutexes[y]);
+    args->counters->values[y]--;
+    pthread_mutex_unlock(&args->counters->mutexes[y]);
+}
+
+void* student_work(void* void_arg) {
+    // Можна передавати тільки year_counters_t*, а student_args_t тримати на стеку потоку!
+    student_args_t args = { .counters = (year_counters_t*)void_arg, .current_year = 0 };
+
+    for (args.current_year = 0; args.current_year < ENGINEERS_IDX; args.current_year++) {
+        int y = args.current_year;
+
+        pthread_mutex_lock(&args.counters->mutexes[y]);
+        args.counters->values[y]++;
+        pthread_mutex_unlock(&args.counters->mutexes[y]);
+
+        // push і pop ОБОВ'ЯЗКОВО парні в одному блоці { ... }!
+        pthread_cleanup_push(decrement_counter, &args);
+        msleep(1000);           // nanosleep — точка скасування!
+        pthread_cleanup_pop(1); // 1 = виконати decrement_counter і при переході, і при cancel
+    }
+
+    // Дійшов до інженерів
+    pthread_mutex_lock(&args.counters->mutexes[ENGINEERS_IDX]);
+    args.counters->values[ENGINEERS_IDX]++;
+    pthread_mutex_unlock(&args.counters->mutexes[ENGINEERS_IDX]);
+    return NULL;
+}
+```
+
+### Як безпечно викликати `pthread_cancel` і `pthread_join` у `main`:
+```c
+// 1. Скасування: ігноруємо ESRCH, бо потік міг уже завершитись сам (став інженером за 3с!)
+int err = pthread_cancel(tids[idx]);
+if (err != 0 && err != ESRCH)
+    HANDLE_ERR(err);
+
+// 2. Збір результатів після завершення 4 секунд:
+int expelled = 0;
+for (int i = 0; i < n; i++) {
+    void* res = NULL;
+    HANDLE_ERR(pthread_join(tids[i], &res));
+
+    if (res == PTHREAD_CANCELED) {
+        expelled++;
+    } else if (res != NULL) {
+        // ТІЛЬКИ якщо потік повернув malloc-пам'ять, і це НЕ PTHREAD_CANCELED!
+        free(res);
+    }
+}
+```
+
+> [!CAUTION]
+> **Коли цей шаблон спрацює НЕПРАВИЛЬНО (усі нюанси):**
+> 1. **`free(res)` на `PTHREAD_CANCELED`:** `PTHREAD_CANCELED` — це спецконстанта (часто `(void*)-1`), а не адреса купи! Якщо зробити `free(res)` без перевірки `res != PTHREAD_CANCELED` $\rightarrow$ миттєвий **Segfault**.
+> 2. **Непарні `pthread_cleanup_push` / `pthread_cleanup_pop` або `return`/`break` між ними:** вони розкриваються в `{` і `}`. Вони **мусять** стояти в одному лексичному блоці `{ ... }`, і не можна робити `return` чи `break` між ними (інакше код не скомпілюється або отримаєш UB).
+> 3. **`HANDLE_ERR(pthread_cancel(tid))` на потоці, який уже сам завершився:** якщо потік закінчився до виклику `pthread_cancel` (напр., студент закінчив навчання за 3с, а цикл іде 4с), `pthread_cancel` може повернути **`ESRCH`**, і `HANDLE_ERR` вб'є всю програму! Завжди перевіряй `if (err != 0 && err != ESRCH)`.
+> 4. **Точка скасування всередині заблокованого м'ютекса:** `pthread_mutex_lock` сам **не є** точкою скасування, але якщо **після** `lock` і **до** `unlock` викликати `nanosleep`/`read`/`printf` без cleanup handler'а для `pthread_mutex_unlock` $\rightarrow$ при скасуванні м'ютекс залишиться заблокованим назавжди (**deadlock**)!
+> 5. **Потік без точок скасування:** якщо в потоці є `while (1)` лише з обчисленнями (без `nanosleep`/`read`/`sigwait`), `pthread_cancel` у режимі `DEFERRED` **ніколи його не зупинить**. Треба додати `pthread_testcancel();`.
+> 6. **Логічний баг із випадковим вибором у `prog20.c`:** цикл `do { idx = rand() % count; } while (removed[idx]);` починає дуже довго крутитися, коли лишилось мало активних студентів (і зависне навічно, якщо не перевірити `present == 0`). Краще вибирати `target = rand() % active_count` і пройтися циклом по невідрахованих (гарантовано $O(n)$).
+> 7. **`nanosleep` у `msleep`:** якщо в програмі є ще й сигнали (напр. `SIGALRM` або `EINTR`), `nanosleep(&req, &rem)` поверне `-1` з `errno == EINTR`! Якщо ти написав `if (nanosleep(...) == -1) ERR(...)` без перевірки `errno == EINTR`, програма впаде. Правильно: `while (nanosleep(&req, &req) == -1 && errno == EINTR);`.
+
+---
+
+## 12. Шпаргалка «Uwagi i pytania» (Сигнали + Скасування)
+
+Короткі відповіді на контрольні питання з туторіалу (часто трапляються на тесті/варштаті):
+
+1. **Скільки потоків у `prog19.c`?**
+   **Два:** головний потік (`main`, створений ОС разом із процесом) + один створений нами потік `signal_handling`.
+2. **Чому в `prog19.c` очікування раз на секунду — це не поганий busy waiting (на відміну від `prog18.c`)?**
+   Бо вивід раз на секунду — це частина умови задачі; якби її не було, ми б просто чекали завершення через `pthread_join`.
+3. **Чому в прикладах `prog19.c`/`prog20.c` не перевіряють помилки `pthread_mutex_lock`/`unlock`?**
+   Стандартний (default) тип м'ютекса не виконує додаткових перевірок і не повертає помилки в типових ситуаціях (на відміну від `PTHREAD_MUTEX_ERRORCHECK`, який розглядають на SOP2).
+4. **Скільки м'ютексів у `prog20.c` і що вони захищають?**
+   **4 м'ютекси** — по одному на кожен зі спільних лічильників (1, 2, 3 курс та інженери).
+5. **Чи мусить `current_year` передаватись із `main`?**
+   **Ні** — його зручніше тримати як локальну (автоматичну) змінну всередині функції потоку (як у шаблоні вище), передаючи в потік лише вказівник на `year_counters_t`.
+6. **Які функції в `student_life` (`prog20.c`) є точками скасування і звідки це знати?**
+   Тільки **`nanosleep`** (усередині `msleep`). Повний список точок скасування — у **`man 7 pthreads`**.
+7. **Коли зменшується лічильник курсу в `prog20.c`?**
+   У двох випадках: **під час скасування** потоку (cleanup handler) і **при знятті** handler'а через `pthread_cleanup_pop(1)` (звичайний перехід на наступний курс).
+8. **Як альтернативно можна відміряти 4 секунди в `prog20.c` замість `clock_gettime`?**
+   Викликати `alarm(4)` і заблокувати `SIGALRM` у всіх потоках, а в окремому потоці чекати `SIGALRM` через `sigwait` і виставляти прапорець завершення.
